@@ -1,0 +1,200 @@
+---
+title: "MCH household survey — data quality assurance report"
+subtitle: "Automated end-of-collection QA summary"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+library(tidyverse)
+library(lubridate)
+library(knitr)
+library(kableExtra)
+
+df <- read_csv("../sample_data/mch_clean.csv", show_col_types = FALSE) %>%
+  mutate(
+    interview_date = as_date(interview_date),
+    submission_datetime = as_datetime(submission_datetime)
+  )
+```
+
+## 1. Overview
+
+```{r overview-stats}
+n_total       <- nrow(df)
+n_enumerators <- n_distinct(df$enumerator_id)
+n_clusters    <- n_distinct(df$cluster_id)
+date_range    <- range(df$interview_date, na.rm = TRUE)
+
+tibble(
+  Metric = c("Total submissions", "Active enumerators", "Clusters covered",
+             "Collection period start", "Collection period end"),
+  Value  = c(n_total, n_enumerators, n_clusters,
+             as.character(date_range[1]), as.character(date_range[2]))
+) %>% kable() %>% kable_styling(full_width = FALSE)
+```
+
+## 2. Submission progress over time
+
+```{r progress-chart, fig.width=8, fig.height=4}
+df %>%
+  count(interview_date) %>%
+  arrange(interview_date) %>%
+  mutate(cumulative = cumsum(n)) %>%
+  ggplot(aes(interview_date, cumulative)) +
+  geom_line(color = "#1D9E75", linewidth = 1) +
+  geom_point(color = "#0F6E56", size = 1.5) +
+  labs(x = NULL, y = "Cumulative submissions",
+       title = "Cumulative data collection progress") +
+  theme_minimal(base_size = 12)
+```
+
+## 3. Data quality flags
+
+```{r flag-summary}
+flag_cols <- names(df)[str_starts(names(df), "flag_")]
+
+flag_summary <- df %>%
+  summarise(across(all_of(flag_cols), ~ sum(.x, na.rm = TRUE))) %>%
+  pivot_longer(everything(), names_to = "Flag", values_to = "Count") %>%
+  mutate(
+    Flag = str_remove(Flag, "^flag_") %>% str_replace_all("_", " ") %>% str_to_sentence(),
+    `Pct of submissions` = scales::percent(Count / n_total, accuracy = 0.1)
+  ) %>%
+  arrange(desc(Count))
+
+flag_summary %>% kable() %>% kable_styling(full_width = FALSE) %>%
+  row_spec(which(flag_summary$Count > 0.05 * n_total), background = "#FAECE7")
+```
+
+Rows highlighted in light coral exceed a 5% threshold and warrant a closer
+look before the dataset is signed off as final.
+
+## 4. Enumerator-level performance
+
+The core QA question at the enumerator level: who is generating
+disproportionately more flagged records, and who is interviewing
+suspiciously fast?
+
+```{r enumerator-table}
+enum_table <- df %>%
+  group_by(enumerator_id) %>%
+  summarise(
+    submissions   = n(),
+    median_duration_min = median(duration_minutes, na.rm = TRUE),
+    flagged = sum(if_any(all_of(flag_cols), ~ .x == TRUE), na.rm = TRUE),
+    flag_rate = flagged / submissions,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(flag_rate))
+
+enum_table %>%
+  mutate(flag_rate = scales::percent(flag_rate, accuracy = 0.1)) %>%
+  kable(col.names = c("Enumerator", "Submissions", "Median duration (min)",
+                       "Flagged records", "Flag rate")) %>%
+  kable_styling(full_width = FALSE) %>%
+  row_spec(which(enum_table$flag_rate > 0.10), background = "#FAECE7")
+```
+
+```{r duration-boxplot, fig.width=8, fig.height=4}
+overall_median <- median(df$duration_minutes, na.rm = TRUE)
+overall_sd <- sd(df$duration_minutes, na.rm = TRUE)
+
+df %>%
+  ggplot(aes(x = enumerator_id, y = duration_minutes)) +
+  geom_boxplot(fill = "#9FE1CB", color = "#0F6E56", outlier.alpha = 0.4) +
+  geom_hline(yintercept = overall_median - 1.5 * overall_sd,
+             linetype = "dashed", color = "#D85A30") +
+  geom_hline(yintercept = overall_median + 1.5 * overall_sd,
+             linetype = "dashed", color = "#D85A30") +
+  labs(x = NULL, y = "Interview duration (minutes)",
+       title = "Interview duration by enumerator",
+       subtitle = "Dashed lines = ±1.5 SD from overall median (outlier guide)") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## 5. Duplicate and consistency checks
+
+```{r duplicate-check}
+dup_summary <- df %>%
+  filter(flag_duplicate_household) %>%
+  count(household_id, name = "n_records") %>%
+  arrange(desc(n_records))
+
+if (nrow(dup_summary) == 0) {
+  cat("No duplicate household IDs detected.")
+} else {
+  dup_summary %>% kable() %>% kable_styling(full_width = FALSE)
+}
+```
+
+```{r logic-checks}
+logic_checks <- tibble(
+  Check = c(
+    "Mother's age outside 13-49 range",
+    "ANC visit count > 20",
+    "Interview duration under 5 minutes (possible speeding)",
+    "Consent given but child sex missing (broken skip logic)"
+  ),
+  `Records affected` = c(
+    sum(df$flag_implausible_mother_age, na.rm = TRUE),
+    sum(df$flag_implausible_anc_visits, na.rm = TRUE),
+    sum(df$flag_speeding_interview, na.rm = TRUE),
+    sum(df$flag_missing_consent_chain, na.rm = TRUE)
+  )
+)
+logic_checks %>% kable() %>% kable_styling(full_width = FALSE)
+```
+
+## 6. Missingness on key indicators
+
+```{r missingness}
+miss_table <- df %>%
+  summarise(
+    `Birth weight` = mean(is.na(birth_weight_kg)),
+    `MUAC`         = mean(is.na(muac_cm)),
+    `Mother's education` = mean(is.na(mother_education)),
+  ) %>%
+  pivot_longer(everything(), names_to = "Indicator", values_to = "Pct missing") %>%
+  mutate(`Pct missing` = scales::percent(`Pct missing`, accuracy = 0.1))
+
+miss_table %>% kable() %>% kable_styling(full_width = FALSE)
+```
+
+## 7. Recommendations
+
+```{r recommendations, results='asis'}
+recs <- c()
+high_flag_enums <- enum_table %>% filter(flag_rate > 0.10) %>% pull(enumerator_id)
+if (length(high_flag_enums) > 0) {
+  recs <- c(recs, paste0(
+    "- Schedule a retraining or spot-check call with: ",
+    paste(high_flag_enums, collapse = ", "),
+    " (flag rate above 10%)."
+  ))
+}
+if (nrow(dup_summary) > 0) {
+  recs <- c(recs, "- Resolve duplicate household IDs before final dataset lock; confirm with field supervisors whether these are re-visits or data entry duplicates.")
+}
+if (sum(df$flag_speeding_interview, na.rm = TRUE) > 0) {
+  recs <- c(recs, "- Review speeding interviews (under 5 minutes) against audio recordings or call back a sample of respondents.")
+}
+if (length(recs) == 0) {
+  cat("No critical issues detected in this round - dataset meets standard QA thresholds.")
+} else {
+  cat(paste(recs, collapse = "\n"))
+}
+```
+
+---
+
+*This report is generated automatically from `sample_data/mch_clean.csv`.
+Re-knit after every data pull to get an updated QA snapshot — see
+`README.md` for the full pipeline.*

@@ -1,0 +1,10 @@
+# R packages required to knit qa_report/qa_report.Rmd
+# Install with:
+#   install.packages(c("tidyverse", "lubridate", "knitr", "kableExtra", "rmarkdown", "scales"))
+
+tidyverse
+lubridate
+knitr
+kableExtra
+rmarkdown
+scales

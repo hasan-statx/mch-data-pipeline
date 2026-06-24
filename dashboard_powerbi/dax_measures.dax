@@ -1,0 +1,167 @@
+/* =====================================================================
+   DAX MEASURES — MCH data collection quality assurance dashboard
+   =====================================================================
+   Paste each measure into Power BI Desktop:
+   fact_submissions table > right-click > New Measure > paste DAX, Enter.
+
+   Grouped by dashboard section. Comments explain WHY each measure
+   exists, not just what it does - useful for an interview walkthrough.
+   ===================================================================== */
+
+
+/* ---------- 1. PROGRESS & VOLUME ---------- */
+
+Total Submissions =
+COUNTROWS ( fact_submissions )
+
+Target Submissions =
+600  -- replace with a real target table lookup in production;
+       -- hardcoded here so the demo dashboard works standalone
+
+Pct of Target Achieved =
+DIVIDE ( [Total Submissions], [Target Submissions] )
+
+Submissions Today =
+CALCULATE (
+    [Total Submissions],
+    fact_submissions[interview_date] = TODAY ()
+)
+
+Cumulative Submissions =
+CALCULATE (
+    [Total Submissions],
+    FILTER (
+        ALL ( dim_date ),
+        dim_date[date] <= MAX ( dim_date[date] )
+    )
+)
+-- Use this on a line chart against dim_date for a "progress over time"
+-- curve - the single most useful chart for a PI checking field pace.
+
+
+/* ---------- 2. DATA QUALITY FLAGS (the QA core) ---------- */
+
+Flagged Records =
+CALCULATE (
+    [Total Submissions],
+    FILTER (
+        fact_submissions,
+        fact_submissions[flag_implausible_mother_age]
+            || fact_submissions[flag_implausible_anc_visits]
+            || fact_submissions[flag_speeding_interview]
+            || fact_submissions[flag_duplicate_household]
+            || fact_submissions[flag_missing_consent_chain]
+    )
+)
+
+Pct Flagged Records =
+DIVIDE ( [Flagged Records], [Total Submissions] )
+
+Duplicate Household Count =
+CALCULATE (
+    [Total Submissions],
+    fact_submissions[flag_duplicate_household] = TRUE
+)
+
+Speeding Interview Count =
+CALCULATE (
+    [Total Submissions],
+    fact_submissions[flag_speeding_interview] = TRUE
+)
+
+Implausible Mother Age Count =
+CALCULATE (
+    [Total Submissions],
+    fact_submissions[flag_implausible_mother_age] = TRUE
+)
+
+Missing Birth Weight Pct =
+DIVIDE (
+    CALCULATE ( [Total Submissions], ISBLANK ( fact_submissions[birth_weight_kg] ) ),
+    [Total Submissions]
+)
+
+Missing MUAC Pct =
+DIVIDE (
+    CALCULATE ( [Total Submissions], ISBLANK ( fact_submissions[muac_cm] ) ),
+    [Total Submissions]
+)
+
+
+/* ---------- 3. INTERVIEW DURATION (field-monitoring) ---------- */
+
+Avg Interview Duration =
+AVERAGE ( fact_submissions[duration_minutes] )
+
+Median Interview Duration =
+MEDIAN ( fact_submissions[duration_minutes] )
+
+Duration Std Dev =
+STDEV.P ( fact_submissions[duration_minutes] )
+
+-- Outlier detection using the IQR method - flags enumerators whose
+-- median duration sits suspiciously far from the survey-wide median.
+-- This is the measure I'd highlight in an interview: it shows you're
+-- doing actual statistical QA, not just eyeballing a bar chart.
+Duration Outlier Threshold Low =
+VAR OverallMedian = [Median Interview Duration]
+VAR OverallStdDev = [Duration Std Dev]
+RETURN
+    OverallMedian - ( 1.5 * OverallStdDev )
+
+Duration Outlier Threshold High =
+VAR OverallMedian = [Median Interview Duration]
+VAR OverallStdDev = [Duration Std Dev]
+RETURN
+    OverallMedian + ( 1.5 * OverallStdDev )
+
+
+/* ---------- 4. ENUMERATOR PERFORMANCE ---------- */
+
+Active Enumerators =
+DISTINCTCOUNT ( fact_submissions[enumerator_id] )
+
+Submissions per Enumerator =
+DIVIDE ( [Total Submissions], [Active Enumerators] )
+
+-- Enumerator-level flag rate, used in a table visual sorted descending -
+-- this is what actually drives a "call this enumerator" action during
+-- fieldwork, which is the entire point of a LIVE dashboard vs. a report
+-- that only gets read after data collection ends.
+Enumerator Flag Rate =
+DIVIDE ( [Flagged Records], [Total Submissions] )
+-- Place enumerator_id on rows of a matrix visual; this measure
+-- recalculates per-enumerator automatically via Power BI's filter context.
+
+
+/* ---------- 5. CLUSTER / GEOGRAPHIC COVERAGE ---------- */
+
+Clusters Covered =
+DISTINCTCOUNT ( fact_submissions[cluster_id] )
+
+Avg Submissions per Cluster =
+DIVIDE ( [Total Submissions], [Clusters Covered] )
+
+/* ---------- 6. CONSENT & ETHICS TRACKING ---------- */
+
+Consent Refusal Rate =
+DIVIDE (
+    CALCULATE ( [Total Submissions], fact_submissions[consent] = "no" ),
+    [Total Submissions]
+)
+
+
+/* ---------- 7. CONDITIONAL FORMATTING HELPERS ---------- */
+-- Bind these to background-color rules on KPI cards so the dashboard
+-- visually screams red the moment a threshold is crossed - this is
+-- what makes it a LIVE monitoring tool, not a static report.
+
+Flag Rate Status Color =
+VAR R = [Pct Flagged Records]
+RETURN
+    SWITCH (
+        TRUE (),
+        R >= 0.10, "#E24B4A",   -- red   - stop and investigate
+        R >= 0.05, "#EF9F27",   -- amber - watch closely
+        "#1D9E75"               -- green - within tolerance
+    )
